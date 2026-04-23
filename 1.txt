@@ -1,0 +1,229 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+const int SCREEN_WIDTH = 128;
+const int SCREEN_HEIGHT = 64;
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+const int relayPin = 6;
+const int startButtonPin = 8;
+const int encoderCLK = 3;
+const int encoderDT = 4;
+const int encoderSW = 5;
+
+volatile int encoderDirection = 0;
+bool lastEncoderSW = HIGH;
+unsigned long lastDebounceSW = 0;
+unsigned long lastDebounceStart = 0;
+const unsigned long debounceDelay = 50;
+
+uint8_t hours = 0, minutes = 0, seconds = 5, deciseconds = 0;
+int selectedUnit = 2;
+
+bool relayState = false;
+bool isRunning = false;
+bool wasDone = false;
+bool wasForceStopped = false;
+unsigned long relayStartTime = 0;
+unsigned long totalDuration = 0;
+
+bool blinkState = true;
+unsigned long lastBlink = 0;
+const unsigned long blinkInterval = 500;
+
+unsigned long startButtonPressTime = 0;
+bool startButtonHeld = false;
+bool lastStartButtonState = HIGH;
+
+void setup() {
+  Serial.begin(9600);
+  pinMode(relayPin, OUTPUT);
+  pinMode(startButtonPin, INPUT_PULLUP);
+  pinMode(encoderCLK, INPUT_PULLUP);
+  pinMode(encoderDT, INPUT_PULLUP);
+  pinMode(encoderSW, INPUT_PULLUP);
+
+  digitalWrite(relayPin, HIGH);
+  attachInterrupt(digitalPinToInterrupt(encoderCLK), readEncoder, CHANGE);
+
+  display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
+  display.clearDisplay();
+  display.display();
+}
+
+void loop() {
+  if (millis() - lastBlink >= blinkInterval) {
+    blinkState = !blinkState;
+    lastBlink = millis();
+  }
+
+  // Обработка кнопки энкодера (SW)
+  bool currentSW = digitalRead(encoderSW);
+  if (currentSW != lastEncoderSW && millis() - lastDebounceSW > debounceDelay) {
+    if (currentSW == LOW) {
+      selectedUnit = (selectedUnit + 1) % 4;
+      wasDone = false;
+      wasForceStopped = false;
+      Serial.println("Encoder SW pressed, selectedUnit: " + String(selectedUnit));
+    }
+    lastEncoderSW = currentSW;
+    lastDebounceSW = millis();
+  }
+
+  // Обработка поворота энкодера
+  if (encoderDirection != 0) {
+    adjustSelectedUnit(encoderDirection);
+    wasDone = false;
+    wasForceStopped = false;
+    Serial.println("Encoder rotated, direction: " + String(encoderDirection));
+    encoderDirection = 0;
+  }
+
+  // Обработка кнопки старт
+  bool currentStartButton = digitalRead(startButtonPin);
+
+  if (currentStartButton == LOW && lastStartButtonState == HIGH && millis() - lastDebounceStart > debounceDelay) {
+    startButtonPressTime = millis();
+    startButtonHeld = false;
+    lastDebounceStart = millis();
+    Serial.println("Start button pressed");
+  }
+
+  if (currentStartButton == LOW && !startButtonHeld) {
+    unsigned long heldTime = millis() - startButtonPressTime;
+
+    if (heldTime >= 1000 && isRunning) {
+      isRunning = false;
+      relayState = false;
+      wasForceStopped = true;
+      digitalWrite(relayPin, HIGH);
+      startButtonHeld = true;
+      Serial.println("Timer stopped by holding");
+    }
+  }
+
+  if (currentStartButton == HIGH && lastStartButtonState == LOW && millis() - lastDebounceStart > debounceDelay) {
+    unsigned long heldTime = millis() - startButtonPressTime;
+
+    if (heldTime < 1000 && !isRunning) {
+      isRunning = true;
+      relayState = true;
+      wasDone = false;
+      wasForceStopped = false;
+      digitalWrite(relayPin, LOW);
+      relayStartTime = millis();
+      totalDuration = getTotalTimeMillis();
+      Serial.println("Timer started, duration: " + String(totalDuration) + " ms");
+    }
+
+    lastDebounceStart = millis();
+  }
+
+  lastStartButtonState = currentStartButton;
+
+  // Обновление таймера
+  if (isRunning) {
+    unsigned long elapsed = millis() - relayStartTime;
+    if (relayState && elapsed >= totalDuration) {
+      digitalWrite(relayPin, HIGH);
+      relayState = false;
+      isRunning = false;
+      wasDone = true;
+      Serial.println("Timer finished");
+    }
+  }
+
+  // Обновление дисплея
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(2);
+
+  if (isRunning) {
+    displayCountdown(totalDuration - (millis() - relayStartTime));
+  } else {
+    displaySetup();
+  }
+
+
+  display.setTextSize(1);
+  display.setCursor(0, 48);
+  if (isRunning) {
+    display.print("Running...");
+  } else if (wasForceStopped) {
+    display.print("Stopped");
+  } else if (wasDone) {
+    display.print("Done!");
+  } else {
+    display.print("Set time");
+  }
+
+  display.display();
+}
+
+void displayCountdown(unsigned long remaining) {
+  uint8_t h = remaining / 3600000UL;
+  remaining %= 3600000UL;
+  uint8_t m = remaining / 60000UL;
+  remaining %= 60000UL;
+  uint8_t s = remaining / 1000UL;
+  uint8_t d = (remaining % 1000) / 100;
+  printTime(h, m, s, d, false);
+}
+
+void displaySetup() {
+  bool showBlink = blinkState;
+  printTime(hours, minutes, seconds, deciseconds, showBlink);
+}
+
+void printTime(uint8_t h, uint8_t m, uint8_t s, uint8_t d, bool blinkParts) {
+  char buffer[20];
+  sprintf(buffer, "%02u:%02u:%02u.%1u", h, m, s, d);
+
+  int cursorX = 0;
+  int unitPositions[4] = {0, 3, 6, 9};
+
+  for (int i = 0; i < 11; i++) {
+    bool blinkThis = true;
+    if (i >= unitPositions[selectedUnit] && i < unitPositions[selectedUnit] + (selectedUnit == 3 ? 1 : 2)) {
+      blinkThis = blinkParts;
+    }
+
+    if (blinkThis || isRunning) {
+      display.setCursor(cursorX, 16);
+      display.print(buffer[i]);
+    }
+
+    cursorX += 12;
+  }
+}
+
+void readEncoder() {
+  static int lastCLK = HIGH;
+  int currentCLK = digitalRead(encoderCLK);
+  int dt = digitalRead(encoderDT);
+
+  if (currentCLK != lastCLK) {
+    if (currentCLK == LOW) {
+      encoderDirection = (dt == HIGH) ? 1 : -1;
+    }
+  }
+
+  lastCLK = currentCLK;
+}
+
+void adjustSelectedUnit(int dir) {
+  switch (selectedUnit) {
+    case 0: hours = constrain((int)hours + dir, 0, 99); break;
+    case 1: minutes = constrain((int)minutes + dir, 0, 59); break;
+    case 2: seconds = constrain((int)seconds + dir, 0, 59); break;
+    case 3: deciseconds = constrain((int)deciseconds + dir, 0, 9); break;
+  }
+}
+
+unsigned long getTotalTimeMillis() {
+  return (unsigned long)hours * 3600000UL +
+         (unsigned long)minutes * 60000UL +
+         (unsigned long)seconds * 1000UL +
+         (unsigned long)deciseconds * 100UL;
+}
